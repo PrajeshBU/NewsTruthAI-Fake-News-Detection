@@ -1,0 +1,12 @@
+Flask
+numpy
+pandas
+scikit-learn
+joblib
+nltk
+requests
+gunicorn
+# Specific versions for compatibility:
+lxml[html_clean]
+goose3
+Flask-WTF

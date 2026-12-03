@@ -1,0 +1,183 @@
+import joblib
+import requests
+import pandas as pd
+import re
+import os
+from flask import Flask, render_template, request, redirect, url_for
+from goose3 import Goose # Using Goose3
+from forms import NewsForm
+from config import NEWS_API_KEY, NEWS_API_URL
+
+# --- Application Setup ---
+app = Flask(__name__)
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY') or os.urandom(32) 
+
+# Load the trained model and vectorizer
+try:
+    model = joblib.load('model.pkl')
+    tfidfvect = joblib.load('tfidfvect.pkl')
+except FileNotFoundError:
+    model = None
+    tfidfvect = None
+
+# --- Text Cleaning Utility ---
+def clean_input_text(text):
+    if not isinstance(text, str):
+        text = str(text)
+    text = text.lower()
+    text = re.sub(r'[^a-z0-9\s]', '', text) 
+    text = ' '.join(text.split())
+    return text
+
+# --- Helper Functions ---
+
+# Rewritten to use Goose3
+def get_article_content(url):
+    """Fetches the URL and extracts clean article text and title using Goose3."""
+    try:
+        g = Goose({'browser_user_agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'})
+        article = g.extract(url=url)
+        article_text = f"{article.title}. {article.cleaned_text}"
+        
+        if len(article_text) < 50 or not article.title:
+             return None, None 
+
+        return article_text, article.title
+        
+    except Exception as e:
+        print(f"Error extracting content from URL {url}: {e}")
+        return None, None
+
+def check_external_sources(title):
+    # ... (API Check Logic) ...
+    if len(NEWS_API_KEY) < 20: 
+        return "API Check Skipped (API Key invalid or missing)."
+
+    params = {
+        'apikey': NEWS_API_KEY,
+        'q': title, 
+        'language': 'en',
+        'country': 'us,gb,in',
+        'size': 5,
+    }
+    
+    try:
+        response = requests.get(NEWS_API_URL, params=params, timeout=8)
+        response.raise_for_status() 
+        data = response.json()
+        
+        total_results = data.get('totalResults', 0)
+        
+        if total_results > 5:
+            return f"SUCCESS: {total_results} similar articles found on external APIs. (High Corroboration)"
+        elif total_results > 0:
+            return f"NOTICE: {total_results} similar articles found. (Low Corroboration)"
+        else:
+            return "WARNING: Zero similar articles found on external APIs. (Lacks Corroboration)"
+            
+    except requests.exceptions.RequestException as e:
+        return f"API Check Failed: Network or API error. "
+
+def predict_news(news_text):
+    """Vectorizes the text and predicts using the loaded ML model."""
+    if model is None or tfidfvect is None:
+        return "Model Error: ML components not loaded correctly."
+        
+    cleaned_text = clean_input_text(news_text)
+    
+    news_vect = tfidfvect.transform([cleaned_text])
+    prediction = model.predict(news_vect)[0]
+    
+    return "REAL" if prediction == 1 else "FAKE"
+
+def fetch_top_headlines():
+    # ... (API Fetch Logic) ...
+    if len(NEWS_API_KEY) < 20: 
+        return [{"title": "API Key Missing/Invalid", "url": "#", "description": "Please set the NEWS_API_KEY environment variable."}]
+
+    params = {
+        'apikey': NEWS_API_KEY, 
+        'q': 'technology OR finance OR politics', 
+        'language': 'en',
+        'country': 'us,gb,in',  
+        'size': 10, 
+    }
+    
+    try:
+        response = requests.get(NEWS_API_URL, params=params, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+        
+        return data.get('results', [])
+        
+    except requests.exceptions.RequestException as e:
+        return [{"title": "API Fetch Error", "url": "#", "description": f"Failed to fetch headlines."}]
+
+# --- Flask Routes ---
+
+@app.route('/', methods=['GET', 'POST'])
+def index():
+    form = NewsForm()
+    prediction = None
+    article_text = None
+    user_url = None
+    api_check_result = None
+    source_type = None
+    
+    # FIX: Process all submissions (manual URL/Text, or Live Feed redirect) via GET parameters
+    if 'url' in request.args or 'text' in request.args:
+        
+        # 1. URL Input Processing
+        if request.args.get('url'):
+            user_url = request.args.get('url')
+            form.url.data = user_url # Populate form for display
+            
+            article_text, article_title = get_article_content(user_url)
+            source_type = "URL"
+            
+        # 2. Text Input Processing
+        elif request.args.get('text'):
+            user_text = request.args.get('text')
+            form.text.data = user_text # Populate form for display
+            article_text = user_text
+            article_title = user_text[:50]
+            source_type = "TEXT"
+            
+        # 3. Run Analysis
+        if article_text and source_type:
+            prediction = predict_news(article_text)
+            
+            if source_type == "URL":
+                 api_check_result = check_external_sources(article_title)
+            elif source_type == "TEXT":
+                 api_check_result = "API Check Skipped (Direct text input used)."
+            
+        elif source_type:
+            prediction = f"⚠️ Error: Could not process content from {source_type}. (Check URL or site security)"
+            
+    # The POST method is kept in the route signature but is now ignored
+    # since all logic is handled by the unified GET flow.
+
+    return render_template('index.html', 
+                           form=form, 
+                           prediction=prediction, 
+                           article_text=article_text, 
+                           user_url=user_url,
+                           api_check_result=api_check_result)
+
+@app.route('/live_news_feed', methods=['GET', 'POST'])
+def live_news_feed():
+    
+    if request.method == 'POST':
+        selected_url = request.form.get('selected_url')
+        if selected_url:
+            # FIX: Redirect now relies on the unified GET logic in index()
+            return redirect(url_for('index', url=selected_url))
+            
+    articles = fetch_top_headlines()
+    
+    return render_template('live_news.html', articles=articles)
+
+if __name__ == '__main__':
+    port = int(os.environ.get('PORT', 5000)) 
+    app.run(debug=False, host='0.0.0.0', port=port)
